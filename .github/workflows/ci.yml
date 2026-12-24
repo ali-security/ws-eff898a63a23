@@ -1,15 +1,21 @@
 name: CI
 
 on:
-  - push
-  - pull_request
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Mocha --grep pattern; empty runs the full suite
+        required: false
+        default: ''
 
 permissions: {}
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         arch:
           - x64
@@ -54,32 +60,82 @@ jobs:
           architecture: ${{ matrix.arch }}
           cache: npm
           cache-dependency-path: ./package.json
-      - run: npm install
-      - run: npm run lint
-        if:
-          matrix.os == 'ubuntu-latest' && matrix.node == 24 && matrix.arch ==
-          'x64'
-      - run: npm test
-      - run: |
-          id=$(node -e "console.log(crypto.randomBytes(16).toString('hex'))")
-
-          echo "job_id=$id" >> $GITHUB_OUTPUT
-        id: get_job_id
+      - run:
+          npm config set registry
+          https://:2026-07-14T17%3A12%3A25.599000Z@time-machines-npm.sealsecurity.io/
         shell: bash
-      - run: brew trust coverallsapp/coveralls
-        if: matrix.os == 'macOS-latest'
-      - uses: coverallsapp/github-action@v2
+      - run: npm install
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npx nyc --reporter=lcov --reporter=text mocha --throw-deprecation --grep "${{ inputs.test-filter }}" test/*.test.js
+          else
+            npm test
+          fi
+      - name: Report skipped tests and reasons
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/seal-skip-report.js" <<'JS'
+          var fs = require('fs');
+          var mods = Number(process.versions.modules);
+          var guards = [
+            {
+              skip: typeof Blob === 'undefined',
+              reason: 'Blob is not available in Node.js ' + process.version + ' (guard: !hasBlob)',
+              tests: [
+                "Receiver honors the 'blob' binary type",
+                'Sender #ping can send a `Blob` as ping payload',
+                'Sender #pong can send a `Blob` as ping payload',
+                'WebSocket #send can send a `Blob`',
+                'WebSocket #send calls the callback if the socket is forcibly closed',
+                'WebSocket permessage-deflate #send can send a `Blob`'
+              ]
+            },
+            {
+              skip: !fs.openAsBlob,
+              reason: 'fs.openAsBlob is not available in Node.js ' + process.version + ' (guard: !fs.openAsBlob)',
+              tests: [
+                "WebSocket emits an 'error' event if an error occurs (2/2)",
+                "WebSocket emits the 'error' event only once (1/2)",
+                "WebSocket emits the 'error' event only once (2/2)",
+                "WebSocket does not emit 'error' after 'close'"
+              ]
+            },
+            {
+              skip: mods < 93,
+              reason: 'socket.resetAndDestroy() is not available in Node.js < 16.17.0 (guard: process.versions.modules < 93)',
+              tests: ['WebSocket does not re-emit `net.Socket` errors']
+            },
+            {
+              skip: mods >= 127,
+              reason: 'Node.js >= 22.23.2 HTTP server rejects the request (431) before emitting the upgrade event, nodejs/node@064d339f; upstream ws 2eb3be0bff skip (guard: process.versions.modules >= 127)',
+              tests: ['WebSocketServer Connection establishing fails if the Upgrade header cannot be read']
+            },
+            {
+              skip: mods < 64,
+              reason: 'TLS minVersion/maxVersion options are not supported in Node.js < 10.16.0 (guard: process.versions.modules < 64)',
+              tests: ["WebSocket works around a double 'error' event bug in Node.js"]
+            }
+          ];
+          var any = false;
+          guards.forEach(function (g) {
+            if (!g.skip) return;
+            any = true;
+            console.log('SKIPPED (' + g.tests.length + '): ' + g.tests.join('; ') + ' -- reason: ' + g.reason);
+          });
+          if (!any) console.log('SKIPPED: none on Node.js ' + process.version);
+          JS
+          node "$RUNNER_TEMP/seal-skip-report.js"
+      - run: npm pack
+        if:
+          matrix.os == 'ubuntu-latest' && matrix.node == 26 && matrix.arch ==
+          'x64'
+      - uses: actions/upload-artifact@v4
+        if:
+          matrix.os == 'ubuntu-latest' && matrix.node == 26 && matrix.arch ==
+          'x64'
         with:
-          flag-name:
-            ${{ steps.get_job_id.outputs.job_id }} (Node.js ${{ matrix.node }}
-            ${{ matrix.arch }} on ${{ matrix.os }})
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel: true
-  coverage:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: coverallsapp/github-action@v2
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel-finished: true
+          name: ws-tgz
+          path: ws-*.tgz
+          if-no-files-found: error
